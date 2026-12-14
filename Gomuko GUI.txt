@@ -1,0 +1,940 @@
+TITLE Gomoku & Pente GDI Playable Board (With Live Scoreboard)
+.386
+.model flat, stdcall
+option casemap:none
+
+includelib kernel32.lib
+includelib user32.lib
+includelib gdi32.lib
+
+GetModuleHandleA PROTO :DWORD
+LoadCursorA      PROTO :DWORD, :DWORD
+RegisterClassExA PROTO :DWORD
+CreateWindowExA  PROTO :DWORD, :DWORD, :DWORD, :DWORD, :DWORD, :DWORD, :DWORD, :DWORD, :DWORD, :DWORD, :DWORD, :DWORD
+DefWindowProcA   PROTO :DWORD, :DWORD, :DWORD, :DWORD
+PostQuitMessage  PROTO :DWORD
+GetMessageA      PROTO :DWORD, :DWORD, :DWORD, :DWORD
+TranslateMessage PROTO :DWORD
+DispatchMessageA PROTO :DWORD
+BeginPaint       PROTO :DWORD, :DWORD
+EndPaint         PROTO :DWORD, :DWORD
+InvalidateRect   PROTO :DWORD, :DWORD, :DWORD
+MessageBoxA      PROTO :DWORD, :DWORD, :DWORD, :DWORD
+CreateSolidBrush PROTO :DWORD
+CreatePen        PROTO :DWORD, :DWORD, :DWORD
+SelectObject     PROTO :DWORD, :DWORD
+DeleteObject     PROTO :DWORD
+SetBkMode        PROTO :DWORD, :DWORD
+SetTextColor     PROTO :DWORD, :DWORD
+TextOutA         PROTO :DWORD, :DWORD, :DWORD, :DWORD, :DWORD
+Rectangle        PROTO :DWORD, :DWORD, :DWORD, :DWORD, :DWORD
+MoveToEx         PROTO :DWORD, :DWORD, :DWORD, :DWORD
+LineTo           PROTO :DWORD, :DWORD, :DWORD
+Ellipse          PROTO :DWORD, :DWORD, :DWORD, :DWORD, :DWORD
+lstrlenA         PROTO :DWORD
+
+WS_OVERLAPPEDWINDOW EQU 00CF0000h
+WS_VISIBLE          EQU 10000000h
+CW_USEDEFAULT       EQU 80000000h
+WM_DESTROY          EQU 0002h
+WM_PAINT            EQU 000Fh
+WM_LBUTTONDOWN      EQU 0201h
+IDC_ARROW           EQU 32512
+PS_SOLID            EQU 0
+TRANSPARENT         EQU 1
+MB_OK               EQU 00000000h
+MB_YESNO            EQU 00000004h
+MB_ICONQUESTION     EQU 00000020h
+IDYES               EQU 6
+
+COLOR_SCORE_BG      EQU 002B1E16h      ; Dark bar behind scoreboard text
+COLOR_SCORE_TXT     EQU 00F4F4F4h      ; Crisp light text on scoreboard
+COLOR_WOOD_BG       EQU 002B5D8Ch      ; Wooden board background
+COLOR_GRID_LINE     EQU 00183048h      ; Grid lines
+COLOR_P1_STONE      EQU 00F4F4F4h      ; White stone (Player 1)
+COLOR_P2_STONE      EQU 00141414h      ; Dark stone (Player 2 / AI)
+
+WNDCLASSEXA STRUCT
+    cbSize        DWORD ?
+    style         DWORD ?
+    lpfnWndProc   DWORD ?
+    cbClsExtra    DWORD ?
+    cbWndExtra    DWORD ?
+    hInstance     DWORD ?
+    hIcon         DWORD ?
+    hCursor       DWORD ?
+    hbrBackground DWORD ?
+    lpszMenuName  DWORD ?
+    lpszClassName DWORD ?
+    hIconSm       DWORD ?
+WNDCLASSEXA ENDS
+
+POINT STRUCT
+    x DWORD ?
+    y DWORD ?
+POINT ENDS
+
+RECT STRUCT
+    left   DWORD ?
+    top    DWORD ?
+    right  DWORD ?
+    bottom DWORD ?
+RECT ENDS
+
+PAINTSTRUCT STRUCT
+    hdc         DWORD ?
+    fErase      DWORD ?
+    rcPaint     RECT <>
+    fRestore    DWORD ?
+    fIncUpdate  DWORD ?
+    rgbReserved BYTE 32 DUP(?)
+PAINTSTRUCT ENDS
+
+MSG STRUCT
+    hwnd    DWORD ?
+    message DWORD ?
+    wParam  DWORD ?
+    lParam  DWORD ?
+    time    DWORD ?
+    pt      POINT <>
+MSG ENDS
+
+.data
+    szClassName BYTE "GomokuGdiPlayable", 0
+    szTitle     BYTE "Gomoku / Pente - GDI Board (White = P1, Dark = P2/AI)", 0
+    szModeCap   BYTE "Game Mode Selection", 0
+    szModeMsg   BYTE "Do you want to play against a HUMAN?", 0dh, 0ah, 0dh, 0ah, "Click YES for Human vs Human", 0dh, 0ah, "Click NO for Human vs AI", 0
+    szSizeCap   BYTE "Board Size Selection", 0
+    szSizeMsg   BYTE "Choose your board size:", 0dh, 0ah, 0dh, 0ah, "Click YES for 9x9 Board", 0dh, 0ah, "Click NO for 13x13 Board", 0
+    szP1Win     BYTE "Player 1 (White) wins the round! Click board for next round.", 0
+    szP2Win     BYTE "Player 2 / AI (Dark) wins the round! Click board for next round.", 0
+    szWinCap    BYTE "Round Over", 0
+
+    ; Scoreboard formatted line buffer
+    sbLine      BYTE 160 DUP(0)
+    sbPos       DWORD 0
+    sbLblModeH  BYTE "Mode: Human vs Human | ", 0
+    sbLblModeA  BYTE "Mode: Human vs AI    | ", 0
+    sbLblTurn1  BYTE "Turn: P1(White) | ", 0
+    sbLblTurn2  BYTE "Turn: P2(Dark)  | ", 0
+    sbLblTurnAI BYTE "Turn: AI(Dark)  | ", 0
+    sbLblW1     BYTE "P1 Wins: ", 0
+    sbLblW2     BYTE " | P2 Wins: ", 0
+    sbLblK1     BYTE " || P1 Kills: ", 0
+    sbLblK2     BYTE "/10 | P2 Kills: ", 0
+    sbLblK2End  BYTE "/10", 0
+
+    hInstance   DWORD 0
+    hwndMain    DWORD 0
+    boardSize   DWORD 9
+    cellPx      DWORD 48
+    halfCellPx  DWORD 24
+    boardLeft   DWORD 40
+    boardTop    DWORD 92          ; Leaves room for 64px scoreboard header
+    winWidth    DWORD 540
+    winHeight   DWORD 610
+    guiMode     DWORD 2           ; 1 = Human vs Human, 2 = Human vs AI
+    guiTurn     BYTE  1           ; 1 = White (P1), 2 = Dark (P2/AI)
+    guiWins1    DWORD 0
+    guiWins2    DWORD 0
+    guiKills1   DWORD 0
+    guiKills2   DWORD 0
+    gameOver    DWORD 0
+    gdiBoard    BYTE  225 DUP(0)
+
+    dRow        SDWORD -1, -1, -1,  0, 0,  1, 1, 1
+    dCol        SDWORD -1,  0,  1, -1, 1, -1, 0, 1
+    drAxis      SDWORD  0,  1,  1,  1
+    dcAxis      SDWORD  1,  0,  1, -1
+
+    wcData      WNDCLASSEXA <>
+    msgData     MSG <>
+    psData      PAINTSTRUCT <>
+
+    hdcCur      DWORD 0
+    hBarBrush   DWORD 0
+    hWoodBrush  DWORD 0
+    hOldBrush   DWORD 0
+    hGridPen    DWORD 0
+    hOldPen     DWORD 0
+    hP1Brush    DWORD 0
+    hP2Brush    DWORD 0
+    boardSpan   DWORD 0
+    rowPos      DWORD 0
+    colPos      DWORD 0
+    cxPos       DWORD 0
+    cyPos       DWORD 0
+    rad         DWORD 0
+    x1          DWORD 0
+    y1          DWORD 0
+    x2          DWORD 0
+    y2          DWORD 0
+    clickX      DWORD 0
+    clickY      DWORD 0
+    rowIdx      DWORD 0
+    colIdx      DWORD 0
+    oppStone    BYTE  0
+    stepR       DWORD 0
+    stepC       DWORD 0
+    cap1        DWORD 0
+    cap2        DWORD 0
+
+.code
+AppendSbStr PROC uses eax esi edi, pStr:DWORD
+    mov esi, pStr
+    mov edi, OFFSET sbLine
+    add edi, sbPos
+copy_loop:
+    mov al, [esi]
+    cmp al, 0
+    je done_copy
+    mov [edi], al
+    inc esi
+    inc edi
+    inc sbPos
+    jmp copy_loop
+done_copy:
+    ret
+AppendSbStr ENDP
+
+AppendSbUint PROC uses eax ebx ecx edx edi, val:DWORD
+    mov eax, val
+    mov ecx, 0
+    mov ebx, 10
+    cmp eax, 0
+    jne div_digits
+    push '0'
+    inc ecx
+    jmp emit_digits
+div_digits:
+    cmp eax, 0
+    je emit_digits
+    xor edx, edx
+    div ebx
+    add dl, '0'
+    movzx edx, dl
+    push edx
+    inc ecx
+    jmp div_digits
+emit_digits:
+    mov edi, OFFSET sbLine
+    add edi, sbPos
+pop_digits:
+    cmp ecx, 0
+    je done_uint
+    pop eax
+    mov [edi], al
+    inc edi
+    inc sbPos
+    dec ecx
+    jmp pop_digits
+done_uint:
+    mov edi, OFFSET sbLine
+    add edi, sbPos
+    mov BYTE PTR [edi], 0
+    ret
+AppendSbUint ENDP
+
+DrawScoreboardGdi PROC uses eax ebx ecx edx
+    mov eax, boardSpan
+    add eax, 80
+
+    INVOKE CreateSolidBrush, COLOR_SCORE_BG
+    mov hBarBrush, eax
+    INVOKE SelectObject, hdcCur, hBarBrush
+    mov hOldBrush, eax
+
+    mov eax, boardSpan
+    add eax, 80
+    INVOKE Rectangle, hdcCur, 0, 0, eax, 60
+
+    INVOKE SelectObject, hdcCur, hOldBrush
+    INVOKE DeleteObject, hBarBrush
+
+    ; Build scoreboard text line
+    mov sbPos, 0
+    mov sbLine[0], 0
+
+    cmp guiMode, 1
+    je mode_h
+    INVOKE AppendSbStr, ADDR sbLblModeA
+    jmp build_turn
+mode_h:
+    INVOKE AppendSbStr, ADDR sbLblModeH
+
+build_turn:
+    cmp guiTurn, 1
+    je turn_w
+    cmp guiMode, 2
+    je turn_ai
+    INVOKE AppendSbStr, ADDR sbLblTurn2
+    jmp build_stats
+turn_ai:
+    INVOKE AppendSbStr, ADDR sbLblTurnAI
+    jmp build_stats
+turn_w:
+    INVOKE AppendSbStr, ADDR sbLblTurn1
+
+build_stats:
+    INVOKE AppendSbStr, ADDR sbLblW1
+    INVOKE AppendSbUint, guiWins1
+    INVOKE AppendSbStr, ADDR sbLblW2
+    INVOKE AppendSbUint, guiWins2
+    INVOKE AppendSbStr, ADDR sbLblK1
+    INVOKE AppendSbUint, guiKills1
+    INVOKE AppendSbStr, ADDR sbLblK2
+    INVOKE AppendSbUint, guiKills2
+    INVOKE AppendSbStr, ADDR sbLblK2End
+
+    INVOKE SetBkMode, hdcCur, TRANSPARENT
+    INVOKE SetTextColor, hdcCur, COLOR_SCORE_TXT
+    INVOKE lstrlenA, ADDR sbLine
+    INVOKE TextOutA, hdcCur, 16, 20, ADDR sbLine, eax
+
+    ret
+DrawScoreboardGdi ENDP
+
+ConfigureMatchSetup PROC
+    push eax
+
+    ; 1. Ask Human vs AI
+    INVOKE MessageBoxA, 0, ADDR szModeMsg, ADDR szModeCap, MB_YESNO or MB_ICONQUESTION
+    cmp eax, IDYES
+    je pick_human
+    mov guiMode, 2
+    jmp ask_size
+
+pick_human:
+    mov guiMode, 1
+
+ask_size:
+    ; 2. Ask 9x9 vs 13x13 board
+    INVOKE MessageBoxA, 0, ADDR szSizeMsg, ADDR szSizeCap, MB_YESNO or MB_ICONQUESTION
+    cmp eax, IDYES
+    je pick_9x9
+
+    ; 13x13 layout
+    mov boardSize, 13
+    mov cellPx, 36
+    mov halfCellPx, 18
+    mov winWidth, 560
+    mov winHeight, 635
+    jmp setup_done
+
+pick_9x9:
+    ; 9x9 layout
+    mov boardSize, 9
+    mov cellPx, 48
+    mov halfCellPx, 24
+    mov winWidth, 540
+    mov winHeight, 610
+
+setup_done:
+    pop eax
+    ret
+ConfigureMatchSetup ENDP
+
+ResetGdiBoard PROC
+    push eax
+    push ecx
+    push edi
+    mov ecx, 225
+    mov edi, 0
+clr_loop:
+    mov gdiBoard[edi], 0
+    inc edi
+    loop clr_loop
+    mov guiTurn, 1
+    mov guiKills1, 0
+    mov guiKills2, 0
+    mov gameOver, 0
+    pop edi
+    pop ecx
+    pop eax
+    ret
+ResetGdiBoard ENDP
+
+CheckLine5At PROC uses ebx ecx edx esi edi, r0:DWORD, c0:DWORD, who:BYTE
+    mov esi, 0
+axis_loop:
+    cmp esi, 4
+    jge no_win5
+
+    mov ecx, 1
+
+    mov eax, r0
+    mov ebx, c0
+pos_step:
+    add eax, drAxis[esi*4]
+    add ebx, dcAxis[esi*4]
+    cmp eax, 0
+    jl neg_init
+    cmp eax, boardSize
+    jge neg_init
+    cmp ebx, 0
+    jl neg_init
+    cmp ebx, boardSize
+    jge neg_init
+
+    push eax
+    mul boardSize
+    add eax, ebx
+    mov dl, gdiBoard[eax]
+    pop eax
+    cmp dl, who
+    jne neg_init
+    inc ecx
+    jmp pos_step
+
+neg_init:
+    mov eax, r0
+    mov ebx, c0
+neg_step:
+    sub eax, drAxis[esi*4]
+    sub ebx, dcAxis[esi*4]
+    cmp eax, 0
+    jl check_cnt
+    cmp eax, boardSize
+    jge check_cnt
+    cmp ebx, 0
+    jl check_cnt
+    cmp ebx, boardSize
+    jge check_cnt
+
+    push eax
+    mul boardSize
+    add eax, ebx
+    mov dl, gdiBoard[eax]
+    pop eax
+    cmp dl, who
+    jne check_cnt
+    inc ecx
+    jmp neg_step
+
+check_cnt:
+    cmp ecx, 5
+    jge win5_found
+    inc esi
+    jmp axis_loop
+
+win5_found:
+    mov eax, 1
+    ret
+
+no_win5:
+    mov eax, 0
+    ret
+CheckLine5At ENDP
+
+ApplyCapturesAt PROC uses ebx ecx edx esi edi, r0:DWORD, c0:DWORD, who:BYTE
+    mov al, who
+    xor al, 3
+    mov oppStone, al
+    mov edi, 0
+    mov esi, 0
+
+dir_loop:
+    cmp esi, 8
+    jge done_caps
+
+    mov eax, r0
+    add eax, dRow[esi*4]
+    mov ebx, c0
+    add ebx, dCol[esi*4]
+    cmp eax, 0
+    jl next_d
+    cmp eax, boardSize
+    jge next_d
+    cmp ebx, 0
+    jl next_d
+    cmp ebx, boardSize
+    jge next_d
+    mov stepR, eax
+    mov stepC, ebx
+    mul boardSize
+    add eax, stepC
+    mov cap1, eax
+    mov dl, gdiBoard[eax]
+    cmp dl, oppStone
+    jne next_d
+
+    mov eax, stepR
+    add eax, dRow[esi*4]
+    mov ebx, stepC
+    add ebx, dCol[esi*4]
+    cmp eax, 0
+    jl next_d
+    cmp eax, boardSize
+    jge next_d
+    cmp ebx, 0
+    jl next_d
+    cmp ebx, boardSize
+    jge next_d
+    mov stepR, eax
+    mov stepC, ebx
+    mul boardSize
+    add eax, stepC
+    mov cap2, eax
+    mov dl, gdiBoard[eax]
+    cmp dl, oppStone
+    jne next_d
+
+    mov eax, stepR
+    add eax, dRow[esi*4]
+    mov ebx, stepC
+    add ebx, dCol[esi*4]
+    cmp eax, 0
+    jl next_d
+    cmp eax, boardSize
+    jge next_d
+    cmp ebx, 0
+    jl next_d
+    cmp ebx, boardSize
+    jge next_d
+    mul boardSize
+    add eax, ebx
+    mov dl, gdiBoard[eax]
+    cmp dl, who
+    jne next_d
+
+    mov eax, cap1
+    mov gdiBoard[eax], 0
+    mov eax, cap2
+    mov gdiBoard[eax], 0
+
+    cmp who, 1
+    jne add_k2
+    add guiKills1, 2
+    cmp guiKills1, 10
+    jl next_d
+    mov edi, 1
+    jmp next_d
+
+add_k2:
+    add guiKills2, 2
+    cmp guiKills2, 10
+    jl next_d
+    mov edi, 1
+
+next_d:
+    inc esi
+    jmp dir_loop
+
+done_caps:
+    mov eax, edi
+    ret
+ApplyCapturesAt ENDP
+
+PickAiCell PROC uses ebx ecx edx esi edi
+    mov eax, boardSize
+    mul boardSize
+    mov ecx, eax
+    mov esi, 0
+ai_w_loop:
+    cmp esi, ecx
+    jge ai_blk_start
+    cmp gdiBoard[esi], 0
+    jne ai_w_next
+    mov gdiBoard[esi], 2
+    push eax
+    push edx
+    mov eax, esi
+    xor edx, edx
+    div boardSize
+    INVOKE CheckLine5At, eax, edx, 2
+    mov edi, eax
+    pop edx
+    pop eax
+    mov gdiBoard[esi], 0
+    cmp edi, 1
+    je ai_pick_esi
+ai_w_next:
+    inc esi
+    jmp ai_w_loop
+
+ai_blk_start:
+    mov esi, 0
+ai_b_loop:
+    cmp esi, ecx
+    jge ai_open_start
+    cmp gdiBoard[esi], 0
+    jne ai_b_next
+    mov gdiBoard[esi], 1
+    push eax
+    push edx
+    mov eax, esi
+    xor edx, edx
+    div boardSize
+    INVOKE CheckLine5At, eax, edx, 1
+    mov edi, eax
+    pop edx
+    pop eax
+    mov gdiBoard[esi], 0
+    cmp edi, 1
+    je ai_pick_esi
+ai_b_next:
+    inc esi
+    jmp ai_b_loop
+
+ai_open_start:
+    mov esi, 0
+ai_o_loop:
+    cmp esi, ecx
+    jge ai_none
+    cmp gdiBoard[esi], 0
+    je ai_pick_esi
+    inc esi
+    jmp ai_o_loop
+
+ai_pick_esi:
+    mov eax, esi
+    ret
+
+ai_none:
+    mov eax, -1
+    ret
+PickAiCell ENDP
+
+DrawGdiBoard PROC
+    pushad
+
+    mov eax, boardSize
+    dec eax
+    mul cellPx
+    mov boardSpan, eax
+
+    ; Draw wooden board area below scoreboard
+    INVOKE CreateSolidBrush, COLOR_WOOD_BG
+    mov hWoodBrush, eax
+    INVOKE SelectObject, hdcCur, hWoodBrush
+    mov hOldBrush, eax
+
+    mov eax, boardSpan
+    add eax, 80
+    mov x2, eax
+
+    mov eax, boardSpan
+    add eax, boardTop
+    add eax, 40
+    mov y2, eax
+
+    INVOKE Rectangle, hdcCur, 0, 60, x2, y2
+
+    INVOKE CreatePen, PS_SOLID, 2, COLOR_GRID_LINE
+    mov hGridPen, eax
+    INVOKE SelectObject, hdcCur, hGridPen
+    mov hOldPen, eax
+
+    mov rowPos, 0
+line_loop:
+    mov eax, rowPos
+    cmp eax, boardSize
+    jge draw_stones
+
+    ; Horizontal line
+    mul cellPx
+    add eax, boardTop
+    mov y1, eax
+    mov y2, eax
+
+    mov eax, boardLeft
+    mov x1, eax
+    add eax, boardSpan
+    mov x2, eax
+
+    INVOKE MoveToEx, hdcCur, x1, y1, 0
+    INVOKE LineTo, hdcCur, x2, y2
+
+    ; Vertical line
+    mov eax, rowPos
+    mul cellPx
+    add eax, boardLeft
+    mov x1, eax
+    mov x2, eax
+
+    mov eax, boardTop
+    mov y1, eax
+    add eax, boardSpan
+    mov y2, eax
+
+    INVOKE MoveToEx, hdcCur, x1, y1, 0
+    INVOKE LineTo, hdcCur, x2, y2
+
+    inc rowPos
+    jmp line_loop
+
+draw_stones:
+    INVOKE CreateSolidBrush, COLOR_P1_STONE
+    mov hP1Brush, eax
+    INVOKE CreateSolidBrush, COLOR_P2_STONE
+    mov hP2Brush, eax
+
+    mov eax, cellPx
+    shr eax, 1
+    sub eax, 3
+    mov rad, eax
+
+    mov rowPos, 0
+row_stones:
+    mov eax, rowPos
+    cmp eax, boardSize
+    jge cleanup_gdi
+    mov colPos, 0
+
+col_stones:
+    mov eax, colPos
+    cmp eax, boardSize
+    jge next_stone_row
+
+    mov eax, rowPos
+    mul boardSize
+    add eax, colPos
+
+    movzx eax, gdiBoard[eax]
+    cmp al, 1
+    je stone_p1
+    cmp al, 2
+    je stone_p2
+    jmp next_stone_col
+
+stone_p1:
+    INVOKE SelectObject, hdcCur, hP1Brush
+    jmp calc_stone_circle
+
+stone_p2:
+    INVOKE SelectObject, hdcCur, hP2Brush
+
+calc_stone_circle:
+    mov eax, colPos
+    mul cellPx
+    add eax, boardLeft
+    mov cxPos, eax
+
+    mov eax, rowPos
+    mul cellPx
+    add eax, boardTop
+    mov cyPos, eax
+
+    mov eax, cxPos
+    sub eax, rad
+    mov x1, eax
+
+    mov eax, cyPos
+    sub eax, rad
+    mov y1, eax
+
+    mov eax, cxPos
+    add eax, rad
+    mov x2, eax
+
+    mov eax, cyPos
+    add eax, rad
+    mov y2, eax
+
+    INVOKE Ellipse, hdcCur, x1, y1, x2, y2
+
+next_stone_col:
+    inc colPos
+    jmp col_stones
+
+next_stone_row:
+    inc rowPos
+    jmp row_stones
+
+cleanup_gdi:
+    INVOKE SelectObject, hdcCur, hOldBrush
+    INVOKE SelectObject, hdcCur, hOldPen
+    INVOKE DeleteObject, hWoodBrush
+    INVOKE DeleteObject, hP1Brush
+    INVOKE DeleteObject, hP2Brush
+    INVOKE DeleteObject, hGridPen
+
+    call DrawScoreboardGdi
+
+    popad
+    ret
+DrawGdiBoard ENDP
+
+WndProc PROC hwnd:DWORD, uMsg:DWORD, wParam:DWORD, lParam:DWORD
+    mov eax, uMsg
+    cmp eax, WM_PAINT
+    je on_paint
+    cmp eax, WM_LBUTTONDOWN
+    je on_lbutton_down
+    cmp eax, WM_DESTROY
+    je on_destroy
+
+    INVOKE DefWindowProcA, hwnd, uMsg, wParam, lParam
+    ret
+
+on_paint:
+    INVOKE BeginPaint, hwnd, ADDR psData
+    mov hdcCur, eax
+    call DrawGdiBoard
+    INVOKE EndPaint, hwnd, ADDR psData
+    mov eax, 0
+    ret
+
+on_lbutton_down:
+    cmp gameOver, 0
+    je process_click
+    call ResetGdiBoard
+    INVOKE InvalidateRect, hwnd, 0, 0
+    mov eax, 0
+    ret
+
+process_click:
+    mov eax, lParam
+    and eax, 0FFFFh
+    mov clickX, eax
+
+    mov eax, lParam
+    shr eax, 16
+    mov clickY, eax
+
+    mov eax, clickX
+    sub eax, boardLeft
+    add eax, halfCellPx
+    js click_done
+    xor edx, edx
+    div cellPx
+    mov colIdx, eax
+
+    mov eax, clickY
+    sub eax, boardTop
+    add eax, halfCellPx
+    js click_done
+    xor edx, edx
+    div cellPx
+    mov rowIdx, eax
+
+    mov eax, rowIdx
+    cmp eax, boardSize
+    jae click_done
+    mov eax, colIdx
+    cmp eax, boardSize
+    jae click_done
+
+    mov eax, rowIdx
+    mul boardSize
+    add eax, colIdx
+    cmp gdiBoard[eax], 0
+    jne click_done
+
+    movzx edx, guiTurn
+    mov gdiBoard[eax], dl
+
+    INVOKE ApplyCapturesAt, rowIdx, colIdx, guiTurn
+    cmp eax, 1
+    je declare_gui_winner
+
+    INVOKE CheckLine5At, rowIdx, colIdx, guiTurn
+    cmp eax, 1
+    je declare_gui_winner
+
+    xor guiTurn, 3
+    INVOKE InvalidateRect, hwnd, 0, 0
+
+    cmp guiMode, 2
+    jne click_done
+    cmp guiTurn, 2
+    jne click_done
+
+    call PickAiCell
+    cmp eax, 0
+    jl click_done
+    mov esi, eax
+    mov gdiBoard[esi], 2
+
+    xor edx, edx
+    div boardSize
+    mov rowIdx, eax
+    mov colIdx, edx
+
+    INVOKE ApplyCapturesAt, rowIdx, colIdx, 2
+    cmp eax, 1
+    je declare_ai_winner
+
+    INVOKE CheckLine5At, rowIdx, colIdx, 2
+    cmp eax, 1
+    je declare_ai_winner
+
+    mov guiTurn, 1
+    INVOKE InvalidateRect, hwnd, 0, 0
+    jmp click_done
+
+declare_gui_winner:
+    cmp guiTurn, 1
+    je p1_gui_win
+    inc guiWins2
+    INVOKE InvalidateRect, hwnd, 0, 0
+    mov gameOver, 1
+    INVOKE MessageBoxA, hwnd, ADDR szP2Win, ADDR szWinCap, MB_OK
+    jmp click_done
+p1_gui_win:
+    inc guiWins1
+    INVOKE InvalidateRect, hwnd, 0, 0
+    mov gameOver, 1
+    INVOKE MessageBoxA, hwnd, ADDR szP1Win, ADDR szWinCap, MB_OK
+    jmp click_done
+
+declare_ai_winner:
+    inc guiWins2
+    INVOKE InvalidateRect, hwnd, 0, 0
+    mov gameOver, 1
+    INVOKE MessageBoxA, hwnd, ADDR szP2Win, ADDR szWinCap, MB_OK
+
+click_done:
+    mov eax, 0
+    ret
+
+on_destroy:
+    INVOKE PostQuitMessage, 0
+    mov eax, 0
+    ret
+WndProc ENDP
+
+WinMain PROC
+    call ConfigureMatchSetup
+
+    INVOKE GetModuleHandleA, 0
+    mov hInstance, eax
+
+    mov wcData.cbSize, SIZEOF WNDCLASSEXA
+    mov wcData.style, 0
+    mov wcData.lpfnWndProc, OFFSET WndProc
+    mov wcData.cbClsExtra, 0
+    mov wcData.cbWndExtra, 0
+    mov eax, hInstance
+    mov wcData.hInstance, eax
+    mov wcData.hIcon, 0
+
+    INVOKE LoadCursorA, 0, IDC_ARROW
+    mov wcData.hCursor, eax
+    mov wcData.hbrBackground, 0
+    mov wcData.lpszMenuName, 0
+    mov wcData.lpszClassName, OFFSET szClassName
+    mov wcData.hIconSm, 0
+
+    INVOKE RegisterClassExA, ADDR wcData
+
+    INVOKE CreateWindowExA, 0, ADDR szClassName, ADDR szTitle,
+        WS_OVERLAPPEDWINDOW or WS_VISIBLE,
+        CW_USEDEFAULT, CW_USEDEFAULT, winWidth, winHeight,
+        0, 0, hInstance, 0
+    mov hwndMain, eax
+
+msg_loop:
+    INVOKE GetMessageA, ADDR msgData, 0, 0, 0
+    cmp eax, 0
+    jle done_app
+    INVOKE TranslateMessage, ADDR msgData
+    INVOKE DispatchMessageA, ADDR msgData
+    jmp msg_loop
+
+done_app:
+    mov eax, msgData.wParam
+    ret
+WinMain ENDP
+
+END WinMain
