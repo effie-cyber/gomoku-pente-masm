@@ -1,0 +1,1386 @@
+TITLE Gomoku & Pente (Scoreboard, x87 FPU Win Stats & Win32 File I/O)
+.386
+.model flat, stdcall
+.stack 4096
+INCLUDE Irvine32.inc
+
+.data
+  ; --- Global Configuration Variables ---
+  boardSize    DWORD 9          ; 9 for 9x9, 13 for 13x13
+  gameMode     DWORD 1          ; 1 = Human (Multiplayer), 2 = Computer (AI)
+  currentplaya BYTE 1           ; 1 = Player 1 (X), 2 = Player 2 / Computer (O)
+
+  ; --- Series & Scoreboard Counters ---
+  totalRounds  DWORD 1          ; Chosen in menu (1..20)
+  currentRound DWORD 1          ; Current round index (1..totalRounds)
+  p1Wins       DWORD 0          ; Cumulative series wins for Player 1
+  p2Wins       DWORD 0          ; Cumulative series wins for Player 2 / AI
+  p1Kills      DWORD 0          ; Per-round stones killed by P1 (0, 2, 4, 6, 8, 10)
+  p2Kills      DWORD 0          ; Per-round stones killed by P2/AI (0, 2, 4, 6, 8, 10)
+  totalP1Kills DWORD 0          ; Cumulative series Pente stones killed by P1
+  totalP2Kills DWORD 0          ; Cumulative series Pente stones killed by P2/AI
+
+  ; --- FPU Floating-Point Variables ---
+  fpuHundred   DWORD 100
+  p1WinPct     REAL8 0.0
+  p2WinPct     REAL8 0.0
+
+  ; --- Win32 File I/O Variables ---
+  fileName     BYTE "gomoku_pente_stats.txt", 0
+  fileHandle   DWORD ?
+  bytesWritten DWORD ?
+  fileSavedMsg BYTE "Series stats saved to gomoku_pente_stats.txt", 0dh, 0ah, 0
+  fileErrMsg   BYTE "Could not open/write gomoku_pente_stats.txt", 0dh, 0ah, 0
+
+  ; Formatted report buffer for WriteFile
+  reportBuf    BYTE 512 DUP(0)
+  repPos       DWORD 0
+
+  repHeader    BYTE "=== GOMOKU & PENTE SERIES REPORT ===", 0dh, 0ah, 0
+  repModeLbl   BYTE "Mode (1=Human, 2=AI): ", 0
+  repSizeLbl   BYTE "Board Size: ", 0
+  repRndLbl    BYTE "Total Rounds: ", 0
+  repP1WinLbl  BYTE "Player 1 (X) Wins: ", 0
+  repP2WinLbl  BYTE "Player 2/AI (O) Wins: ", 0
+  repP1KillLbl BYTE "Player 1 Total Pente Stones Killed: ", 0
+  repP2KillLbl BYTE "Player 2/AI Total Pente Stones Killed: ", 0
+  repNl        BYTE 0dh, 0ah, 0
+
+  ; --- Board Buffer (Max 15x15 = 225 bytes) ---
+  board        BYTE 225 DUP(0)
+
+  ; --- Coordinates & Input ---
+  INPUTROW     DWORD ?
+  INPUTCOL     DWORD ?
+
+  ; --- Variables Used by CheckWin ---
+  currRow      DWORD ?
+  currCol      DWORD ?
+  targetPlayer BYTE ?
+
+  ; --- Pente Direction Offsets & Helper Variables ---
+  dRow         SDWORD -1, -1, -1,  0, 0,  1, 1, 1
+  dCol         SDWORD -1,  0,  1, -1, 1, -1, 0, 1
+  capIdx1      DWORD ?
+  capIdx2      DWORD ?
+  capStepR     DWORD ?
+  capStepC     DWORD ?
+
+  ; --- AI Helper Variables ---
+  aiOrigPlayer BYTE ?
+  simRow       DWORD ?
+  simCol       DWORD ?
+
+  ; --- UI & Menu Strings ---
+  welcome      BYTE "=== GOMOKU / PENTE GAME BOARD ===", 0dh, 0ah, 0
+  menuTitle    BYTE "=== GAME SETUP MENU ===", 0dh, 0ah, 0dh, 0ah, 0
+  modePrompt   BYTE "1. Play against a Human (Multiplayer) or Computer (AI)? (1 = Human, 2 = Computer): ", 0
+  sizePrompt   BYTE "2. Choose Board Size (1 = 9x9, 2 = 13x13): ", 0
+  roundPrompt  BYTE "3. Enter Number of Rounds to Play (1 - 20): ", 0
+
+  colHead9     BYTE "   A B C D E F G H I", 0
+  colHead13    BYTE "   A B C D E F G H I J K L M", 0
+
+  ; --- Visible Scoreboard Strings ---
+  sbTop        BYTE "+--------------------------------------------------------+", 0dh, 0ah, 0
+  sbTitle      BYTE "|                 LIVE SERIES SCOREBOARD                 |", 0dh, 0ah, 0
+  sbRoundLbl   BYTE "|  Round: ", 0
+  sbRoundOf    BYTE " of ", 0
+  sbRoundEnd   BYTE "                                          |", 0dh, 0ah, 0
+  sbP1Label    BYTE "|  Player 1 (X)    -> Wins: ", 0
+  sbP2Label    BYTE "|  Player 2/AI (O) -> Wins: ", 0
+  sbMidKills   BYTE "  | Pente Kills: ", 0
+  sbEndKills   BYTE " / 10 |", 0dh, 0ah, 0
+
+  ; --- FPU Display Strings ---
+  fpuHdrMsg    BYTE "--- FPU WIN PERCENTAGES ---", 0dh, 0ah, 0
+  fpuP1PctMsg  BYTE "Player 1 Win Rate (%):    ", 0
+  fpuP2PctMsg  BYTE "Player 2/AI Win Rate (%): ", 0
+
+  msgRow       BYTE "Enter Row: ", 0
+  msgCol       BYTE "Enter Column: ", 0
+  invalidMsg   BYTE "Invalid move or cell already taken! Try again.", 0dh, 0ah, 0
+  aiMoveMsg    BYTE "Computer placed a stone...", 0dh, 0ah, 0
+  captureMsg   BYTE "PENTE KILL! Captured 2 opponent stones!", 0dh, 0ah, 0
+
+  p1TurnMsg    BYTE "--> Player 1's Turn (X - Yellow)", 0dh, 0ah, 0
+  p2TurnMsg    BYTE "--> Player 2's Turn (O - Black)", 0dh, 0ah, 0
+  aiTurnMsg    BYTE "--> Computer's Turn (O - Black)", 0dh, 0ah, 0
+
+  p1WinMsg     BYTE 0dh, 0ah, "ROUND WINNER: Player 1 (X) Wins this round!", 0dh, 0ah, 0
+  p2WinMsg     BYTE 0dh, 0ah, "ROUND WINNER: Player 2 / Computer (O) Wins this round!", 0dh, 0ah, 0
+  seriesDoneMsg BYTE 0dh, 0ah, "=== SERIES COMPLETE ===", 0dh, 0ah, 0
+
+.code
+main PROC
+    call ShowMenu          ; 1. Pick Mode, Board Size, and Total Rounds
+
+    mov currentRound, 1
+    mov p1Wins, 0
+    mov p2Wins, 0
+    mov totalP1Kills, 0
+    mov totalP2Kills, 0
+
+series_loop:
+    mov eax, currentRound
+    cmp eax, totalRounds
+    jg end_series
+
+    call InitBoard         ; 2. Clear board & reset per-round kills
+
+game_loop:
+    call Clrscr
+    call DrawBoard         ; 3. Render grid + visible scoreboard
+
+    ; 4. Get Move (Human or Computer)
+    mov eax, gameMode
+    cmp eax, 2
+    je check_ai_turn
+
+    call GetPlayerMove
+    jmp evaluate_move
+
+check_ai_turn:
+    cmp currentplaya, 2
+    jne human_turn_in_ai
+    call GetAIMove
+    jmp evaluate_move
+
+human_turn_in_ai:
+    call GetPlayerMove
+
+evaluate_move:
+    ; 5. Check 5-in-a-row win condition
+    call CheckWin
+    cmp eax, 1
+    je declare_winner
+
+    ; 6. Check Pente pair captures (10 stones = 5 pairs = win)
+    call CheckCaptures
+    cmp eax, 1
+    je declare_winner
+
+    ; 7. Switch active player (1 <-> 2)
+    xor currentplaya, 3
+    jmp game_loop
+
+declare_winner:
+    mov al, currentplaya
+    cmp al, 1
+    je add_p1_win
+    inc p2Wins
+    jmp show_round_result
+
+add_p1_win:
+    inc p1Wins
+
+show_round_result:
+    call Clrscr
+    call DrawBoard
+    mov eax, 07h
+    call SetTextColor
+
+    mov al, currentplaya
+    cmp al, 1
+    je p1_wins_banner
+    mov edx, OFFSET p2WinMsg
+    jmp show_winner_print
+
+p1_wins_banner:
+    mov edx, OFFSET p1WinMsg
+
+show_winner_print:
+    call WriteString
+    call Crlf
+    call WaitMsg
+
+    inc currentRound
+    jmp series_loop
+
+end_series:
+    call Clrscr
+    call DrawScoreboard
+    call ComputeFPUStats
+    call PrintFPUStats
+    call SaveSeriesToFile
+
+    mov eax, 0Ah
+    call SetTextColor
+    mov edx, OFFSET seriesDoneMsg
+    call WriteString
+    call WaitMsg
+    exit
+main ENDP
+
+
+; ========================================================
+; ComputeFPUStats PROC: Uses x87 FPU to calculate:
+;   p1WinPct = (p1Wins * 100.0) / totalRounds
+;   p2WinPct = (p2Wins * 100.0) / totalRounds
+; ========================================================
+ComputeFPUStats PROC
+    push eax
+    finit
+
+    ; Player 1 win percentage
+    fild p1Wins
+    fild fpuHundred
+    fmul
+    fild totalRounds
+    fdiv
+    fstp p1WinPct
+
+    ; Player 2 / AI win percentage
+    fild p2Wins
+    fild fpuHundred
+    fmul
+    fild totalRounds
+    fdiv
+    fstp p2WinPct
+
+    pop eax
+    ret
+ComputeFPUStats ENDP
+
+
+; ========================================================
+; PrintFPUStats PROC: Displays FPU win percentages
+; ========================================================
+PrintFPUStats PROC
+    push eax
+    push edx
+
+    mov eax, 0Eh
+    call SetTextColor
+    mov edx, OFFSET fpuHdrMsg
+    call WriteString
+
+    mov eax, 0Fh
+    call SetTextColor
+    mov edx, OFFSET fpuP1PctMsg
+    call WriteString
+    fld p1WinPct
+    call WriteFloat
+    call Crlf
+
+    mov edx, OFFSET fpuP2PctMsg
+    call WriteString
+    fld p2WinPct
+    call WriteFloat
+    call Crlf
+    call Crlf
+
+    pop edx
+    pop eax
+    ret
+PrintFPUStats ENDP
+
+
+; ========================================================
+; SaveSeriesToFile PROC: Uses Win32 File APIs to write
+; series summary to gomoku_pente_stats.txt
+; ========================================================
+SaveSeriesToFile PROC
+    pushad
+
+    mov repPos, 0
+
+    mov esi, OFFSET repHeader
+    call AppendStrToBuf
+
+    mov esi, OFFSET repModeLbl
+    call AppendStrToBuf
+    mov eax, gameMode
+    call AppendUIntToBuf
+    mov esi, OFFSET repNl
+    call AppendStrToBuf
+
+    mov esi, OFFSET repSizeLbl
+    call AppendStrToBuf
+    mov eax, boardSize
+    call AppendUIntToBuf
+    mov esi, OFFSET repNl
+    call AppendStrToBuf
+
+    mov esi, OFFSET repRndLbl
+    call AppendStrToBuf
+    mov eax, totalRounds
+    call AppendUIntToBuf
+    mov esi, OFFSET repNl
+    call AppendStrToBuf
+
+    mov esi, OFFSET repP1WinLbl
+    call AppendStrToBuf
+    mov eax, p1Wins
+    call AppendUIntToBuf
+    mov esi, OFFSET repNl
+    call AppendStrToBuf
+
+    mov esi, OFFSET repP2WinLbl
+    call AppendStrToBuf
+    mov eax, p2Wins
+    call AppendUIntToBuf
+    mov esi, OFFSET repNl
+    call AppendStrToBuf
+
+    mov esi, OFFSET repP1KillLbl
+    call AppendStrToBuf
+    mov eax, totalP1Kills
+    call AppendUIntToBuf
+    mov esi, OFFSET repNl
+    call AppendStrToBuf
+
+    mov esi, OFFSET repP2KillLbl
+    call AppendStrToBuf
+    mov eax, totalP2Kills
+    call AppendUIntToBuf
+    mov esi, OFFSET repNl
+    call AppendStrToBuf
+
+    ; CreateFileA(lpFileName, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+    INVOKE CreateFileA,
+        ADDR fileName,
+        GENERIC_WRITE,
+        0,
+        0,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0
+
+    cmp eax, INVALID_HANDLE_VALUE
+    je write_fail
+    mov fileHandle, eax
+
+    ; WriteFile(hFile, lpBuffer, nNumberOfBytesToWrite, lpNumberOfBytesWritten, lpOverlapped)
+    INVOKE WriteFile,
+        fileHandle,
+        ADDR reportBuf,
+        repPos,
+        ADDR bytesWritten,
+        0
+
+    INVOKE CloseHandle, fileHandle
+
+    mov eax, 0Bh
+    call SetTextColor
+    mov edx, OFFSET fileSavedMsg
+    call WriteString
+    jmp save_done
+
+write_fail:
+    mov eax, 0Ch
+    call SetTextColor
+    mov edx, OFFSET fileErrMsg
+    call WriteString
+
+save_done:
+    popad
+    ret
+SaveSeriesToFile ENDP
+
+
+; ========================================================
+; Helper: Appends null-terminated string at ESI -> reportBuf
+; ========================================================
+AppendStrToBuf PROC
+    push eax
+    push edi
+
+    mov edi, OFFSET reportBuf
+    add edi, repPos
+
+copy_chars:
+    mov al, [esi]
+    cmp al, 0
+    je done_str_copy
+    mov [edi], al
+    inc esi
+    inc edi
+    inc repPos
+    jmp copy_chars
+
+done_str_copy:
+    pop edi
+    pop eax
+    ret
+AppendStrToBuf ENDP
+
+
+; ========================================================
+; Helper: Appends unsigned DWORD in EAX as ASCII -> reportBuf
+; ========================================================
+AppendUIntToBuf PROC
+    pushad
+
+    mov ecx, 0              ; digit count
+    mov ebx, 10
+
+    cmp eax, 0
+    jne div_loop
+    push '0'
+    inc ecx
+    jmp write_digits
+
+div_loop:
+    cmp eax, 0
+    je write_digits
+    xor edx, edx
+    div ebx
+    add dl, '0'
+    movzx edx, dl
+    push edx
+    inc ecx
+    jmp div_loop
+
+write_digits:
+    mov edi, OFFSET reportBuf
+    add edi, repPos
+
+pop_loop:
+    cmp ecx, 0
+    je done_uint
+    pop eax
+    mov [edi], al
+    inc edi
+    inc repPos
+    dec ecx
+    jmp pop_loop
+
+done_uint:
+    popad
+    ret
+AppendUIntToBuf ENDP
+
+
+; ========================================================
+; ShowMenu PROC:
+;   1. Human (1) vs Computer (2)
+;   2. Board Size 9x9 (1) vs 13x13 (2)
+;   3. Number of Rounds (1..20)
+; ========================================================
+ShowMenu PROC
+    pushad
+    call Clrscr
+    mov eax, 07h
+    call SetTextColor
+
+    mov edx, OFFSET menuTitle
+    call WriteString
+
+menu_mode_loop:
+    mov edx, OFFSET modePrompt
+    call WriteString
+    call ReadInt
+    cmp eax, 1
+    je set_human
+    cmp eax, 2
+    je set_computer
+    jmp menu_mode_loop
+
+set_human:
+    mov gameMode, 1
+    jmp menu_size_loop
+
+set_computer:
+    mov gameMode, 2
+
+menu_size_loop:
+    mov edx, OFFSET sizePrompt
+    call WriteString
+    call ReadInt
+    cmp eax, 1
+    je set_9x9
+    cmp eax, 2
+    je set_13x13
+    jmp menu_size_loop
+
+set_9x9:
+    mov boardSize, 9
+    jmp menu_rounds_loop
+
+set_13x13:
+    mov boardSize, 13
+
+menu_rounds_loop:
+    mov edx, OFFSET roundPrompt
+    call WriteString
+    call ReadInt
+    cmp eax, 1
+    jl menu_rounds_loop
+    cmp eax, 20
+    jg menu_rounds_loop
+    mov totalRounds, eax
+
+    popad
+    ret
+ShowMenu ENDP
+
+
+; ========================================================
+; InitBoard PROC: Clears board & resets per-round kills
+; ========================================================
+InitBoard PROC
+    pushad
+    mov ecx, 225
+    mov esi, 0
+
+clear_loop:
+    mov board[esi], 0
+    inc esi
+    loop clear_loop
+
+    mov currentplaya, 1
+    mov p1Kills, 0
+    mov p2Kills, 0
+    popad
+    ret
+InitBoard ENDP
+
+
+; ========================================================
+; DrawScoreboard PROC: Renders visible Wins & Pente Kills
+; ========================================================
+DrawScoreboard PROC
+    pushad
+
+    mov eax, 0Eh
+    call SetTextColor
+    mov edx, OFFSET sbTop
+    call WriteString
+    mov edx, OFFSET sbTitle
+    call WriteString
+    mov edx, OFFSET sbTop
+    call WriteString
+
+    mov eax, 0Bh
+    call SetTextColor
+    mov edx, OFFSET sbRoundLbl
+    call WriteString
+    mov eax, currentRound
+    cmp eax, totalRounds
+    jle print_curr_rnd
+    mov eax, totalRounds
+print_curr_rnd:
+    call WriteDec
+    mov edx, OFFSET sbRoundOf
+    call WriteString
+    mov eax, totalRounds
+    call WriteDec
+    mov edx, OFFSET sbRoundEnd
+    call WriteString
+
+    mov eax, 0Fh
+    call SetTextColor
+    mov edx, OFFSET sbP1Label
+    call WriteString
+    mov eax, p1Wins
+    call WriteDec
+    mov edx, OFFSET sbMidKills
+    call WriteString
+    mov eax, p1Kills
+    call WriteDec
+    mov edx, OFFSET sbEndKills
+    call WriteString
+
+    mov edx, OFFSET sbP2Label
+    call WriteString
+    mov eax, p2Wins
+    call WriteDec
+    mov edx, OFFSET sbMidKills
+    call WriteString
+    mov eax, p2Kills
+    call WriteDec
+    mov edx, OFFSET sbEndKills
+    call WriteString
+
+    mov eax, 0Eh
+    call SetTextColor
+    mov edx, OFFSET sbTop
+    call WriteString
+    call Crlf
+
+    popad
+    ret
+DrawScoreboard ENDP
+
+
+; ========================================================
+; DrawBoard PROC: Renders grid, colors & visible scoreboard
+; ========================================================
+DrawBoard PROC
+    pushad
+
+    mov eax, 07h
+    call SetTextColor
+    mov edx, OFFSET welcome
+    call WriteString
+    call Crlf
+
+    mov eax, 0Fh
+    call SetTextColor
+    cmp boardSize, 13
+    je print_col_13
+    mov edx, OFFSET colHead9
+    jmp print_col_done
+
+print_col_13:
+    mov edx, OFFSET colHead13
+
+print_col_done:
+    call WriteString
+    call Crlf
+
+    mov bl, '1'
+    mov ecx, boardSize
+    mov esi, 0
+
+row_loop:
+    push ecx
+
+    mov eax, 0Fh
+    call SetTextColor
+    mov al, bl
+    call WriteChar
+    mov al, ' '
+    call WriteChar
+    call WriteChar
+
+    mov ecx, boardSize
+
+col_loop:
+    movzx eax, board[esi]
+    cmp al, 1
+    je draw_x
+    cmp al, 2
+    je draw_o
+
+    mov eax, 6Eh
+    call SetTextColor
+    mov al, '.'
+    jmp draw_char
+
+draw_x:
+    mov eax, 6Eh
+    call SetTextColor
+    mov al, 'X'
+    jmp draw_char
+
+draw_o:
+    mov eax, 60h
+    call SetTextColor
+    mov al, 'O'
+
+draw_char:
+    call WriteChar
+
+    mov eax, 6Eh
+    call SetTextColor
+    mov al, ' '
+    call WriteChar
+
+    inc esi
+    loop col_loop
+
+    call Crlf
+    inc bl
+    pop ecx
+    loop row_loop
+
+    call Crlf
+
+    call DrawScoreboard
+
+    mov eax, 07h
+    call SetTextColor
+
+    mov al, currentplaya
+    cmp al, 1
+    je show_p1_banner
+
+    cmp gameMode, 2
+    je show_ai_banner
+    mov edx, OFFSET p2TurnMsg
+    jmp print_banner
+
+show_ai_banner:
+    mov edx, OFFSET aiTurnMsg
+    jmp print_banner
+
+show_p1_banner:
+    mov edx, OFFSET p1TurnMsg
+
+print_banner:
+    call WriteString
+    call Crlf
+
+    popad
+    ret
+DrawBoard ENDP
+
+
+; ========================================================
+; GetPlayerMove PROC: Validates & records human move
+; ========================================================
+GetPlayerMove PROC
+    pushad
+
+retry_input:
+    mov edx, OFFSET msgRow
+    call WriteString
+    call ReadInt
+    mov INPUTROW, eax
+
+    mov edx, OFFSET msgCol
+    call WriteString
+    call ReadInt
+    mov INPUTCOL, eax
+
+    mov eax, INPUTROW
+    cmp eax, 1
+    jl bad_move
+    cmp eax, boardSize
+    jg bad_move
+
+    mov eax, INPUTCOL
+    cmp eax, 1
+    jl bad_move
+    cmp eax, boardSize
+    jg bad_move
+
+    mov eax, INPUTROW
+    dec eax
+    mul boardSize
+    mov ecx, INPUTCOL
+    dec ecx
+    add eax, ecx
+    mov edi, eax
+
+    cmp board[edi], 0
+    jne bad_move
+
+    movzx edx, currentplaya
+    mov board[edi], dl
+    popad
+    ret
+
+bad_move:
+    mov edx, OFFSET invalidMsg
+    call WriteString
+    jmp retry_input
+GetPlayerMove ENDP
+
+
+; ========================================================
+; CanCaptureAtESI PROC: Pure read-only check for AI
+; ========================================================
+CanCaptureAtESI PROC
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+
+    mov eax, esi
+    xor edx, edx
+    div boardSize
+    mov simRow, eax
+    mov simCol, edx
+
+    mov ecx, boardSize
+    dec ecx
+    mov edi, 0
+
+sim_dir_loop:
+    cmp edi, 8
+    jge sim_no_capture
+
+    mov eax, simRow
+    add eax, dRow[edi*4]
+    cmp eax, 0
+    jl sim_next_dir
+    cmp eax, ecx
+    jg sim_next_dir
+    mov capStepR, eax
+
+    mov ebx, simCol
+    add ebx, dCol[edi*4]
+    cmp ebx, 0
+    jl sim_next_dir
+    cmp ebx, ecx
+    jg sim_next_dir
+    mov capStepC, ebx
+
+    mov eax, capStepR
+    mul boardSize
+    add eax, capStepC
+    cmp board[eax], 1
+    jne sim_next_dir
+
+    mov eax, capStepR
+    add eax, dRow[edi*4]
+    cmp eax, 0
+    jl sim_next_dir
+    cmp eax, ecx
+    jg sim_next_dir
+    mov capStepR, eax
+
+    mov ebx, capStepC
+    add ebx, dCol[edi*4]
+    cmp ebx, 0
+    jl sim_next_dir
+    cmp ebx, ecx
+    jg sim_next_dir
+    mov capStepC, ebx
+
+    mov eax, capStepR
+    mul boardSize
+    add eax, capStepC
+    cmp board[eax], 1
+    jne sim_next_dir
+
+    mov eax, capStepR
+    add eax, dRow[edi*4]
+    cmp eax, 0
+    jl sim_next_dir
+    cmp eax, ecx
+    jg sim_next_dir
+    mov capStepR, eax
+
+    mov ebx, capStepC
+    add ebx, dCol[edi*4]
+    cmp ebx, 0
+    jl sim_next_dir
+    cmp ebx, ecx
+    jg sim_next_dir
+    mov capStepC, ebx
+
+    mov eax, capStepR
+    mul boardSize
+    add eax, capStepC
+    cmp board[eax], 2
+    jne sim_next_dir
+
+    mov eax, 1
+    jmp sim_done
+
+sim_next_dir:
+    inc edi
+    jmp sim_dir_loop
+
+sim_no_capture:
+    mov eax, 0
+
+sim_done:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+CanCaptureAtESI ENDP
+
+
+; ========================================================
+; GetAIMove PROC: Win -> Block -> Capture -> Adjacent -> Open
+; ========================================================
+GetAIMove PROC
+    pushad
+
+    mov al, currentplaya
+    mov aiOrigPlayer, al
+
+    mov eax, boardSize
+    mul boardSize
+    mov ecx, eax
+
+    mov esi, 0
+scan_ai_win:
+    cmp esi, ecx
+    jge scan_block_human
+    cmp board[esi], 0
+    jne next_ai_win
+
+    mov currentplaya, 2
+    mov board[esi], 2
+    call SetInputFromFlatESI
+    call CheckWin
+    mov board[esi], 0
+    cmp eax, 1
+    je commit_esi_move
+
+next_ai_win:
+    inc esi
+    jmp scan_ai_win
+
+scan_block_human:
+    mov esi, 0
+scan_block_loop:
+    cmp esi, ecx
+    jge scan_ai_capture
+    cmp board[esi], 0
+    jne next_block_cell
+
+    mov currentplaya, 1
+    mov board[esi], 1
+    call SetInputFromFlatESI
+    call CheckWin
+    mov board[esi], 0
+    cmp eax, 1
+    je commit_esi_move
+
+next_block_cell:
+    inc esi
+    jmp scan_block_loop
+
+scan_ai_capture:
+    mov esi, 0
+scan_cap_loop:
+    cmp esi, ecx
+    jge scan_adjacent_spot
+    cmp board[esi], 0
+    jne next_cap_cell
+
+    call CanCaptureAtESI
+    cmp eax, 1
+    je commit_esi_move
+
+next_cap_cell:
+    inc esi
+    jmp scan_cap_loop
+
+scan_adjacent_spot:
+    mov esi, 0
+adj_cell_loop:
+    cmp esi, ecx
+    jge fallback_open_cell
+    cmp board[esi], 0
+    jne next_adj_cell
+
+    push ecx
+    push esi
+    mov edi, 0
+
+adj_dir_loop:
+    cmp edi, 8
+    jge adj_no_neighbor
+
+    mov eax, esi
+    xor edx, edx
+    div boardSize
+
+    add eax, dRow[edi*4]
+    cmp eax, 0
+    jl adj_next_dir
+    cmp eax, boardSize
+    jge adj_next_dir
+
+    add edx, dCol[edi*4]
+    cmp edx, 0
+    jl adj_next_dir
+    cmp edx, boardSize
+    jge adj_next_dir
+
+    push edx
+    mul boardSize
+    pop edx
+    add eax, edx
+    cmp board[eax], 0
+    jne adj_found_neighbor
+
+adj_next_dir:
+    inc edi
+    jmp adj_dir_loop
+
+adj_found_neighbor:
+    pop esi
+    pop ecx
+    jmp commit_esi_move
+
+adj_no_neighbor:
+    pop esi
+    pop ecx
+
+next_adj_cell:
+    inc esi
+    jmp adj_cell_loop
+
+fallback_open_cell:
+    mov esi, 0
+open_scan_loop:
+    cmp esi, ecx
+    jge done_ai_move
+    cmp board[esi], 0
+    je commit_esi_move
+    inc esi
+    jmp open_scan_loop
+
+commit_esi_move:
+    mov al, aiOrigPlayer
+    mov currentplaya, al
+    mov board[esi], 2
+    call SetInputFromFlatESI
+
+    mov edx, OFFSET aiMoveMsg
+    call WriteString
+    call WaitMsg
+
+done_ai_move:
+    mov al, aiOrigPlayer
+    mov currentplaya, al
+    popad
+    ret
+GetAIMove ENDP
+
+
+; ========================================================
+; Helper: Converts flat index ESI -> 1-based INPUTROW/COL
+; ========================================================
+SetInputFromFlatESI PROC
+    push eax
+    push ebx
+    push edx
+    push esi
+
+    mov eax, esi
+    xor edx, edx
+    div boardSize
+    inc eax
+    mov INPUTROW, eax
+    inc edx
+    mov INPUTCOL, edx
+
+    pop esi
+    pop edx
+    pop ebx
+    pop eax
+    ret
+SetInputFromFlatESI ENDP
+
+
+; ========================================================
+; CheckWin PROC: Checks 5-in-a-row in 4 directions
+; ========================================================
+CheckWin PROC
+    pushad
+
+    mov al, currentplaya
+    mov targetPlayer, al
+
+    mov eax, INPUTROW
+    dec eax
+    mov currRow, eax
+
+    mov eax, INPUTCOL
+    dec eax
+    mov currCol, eax
+
+    mov ebx, boardSize
+    dec ebx
+
+    mov ecx, 1
+    mov esi, currRow
+    mov edi, currCol
+left_loop:
+    cmp edi, 0
+    jle check_right_init
+    dec edi
+    mov eax, esi
+    mul boardSize
+    add eax, edi
+    movzx edx, board[eax]
+    cmp dl, targetPlayer
+    jne check_right_init
+    inc ecx
+    jmp left_loop
+
+check_right_init:
+    mov esi, currRow
+    mov edi, currCol
+right_loop:
+    cmp edi, ebx
+    jge check_horizontal_done
+    inc edi
+    mov eax, esi
+    mul boardSize
+    add eax, edi
+    movzx edx, board[eax]
+    cmp dl, targetPlayer
+    jne check_horizontal_done
+    inc ecx
+    jmp right_loop
+
+check_horizontal_done:
+    cmp ecx, 5
+    jge player_won
+
+    mov ecx, 1
+    mov esi, currRow
+    mov edi, currCol
+up_loop:
+    cmp esi, 0
+    jle check_down_init
+    dec esi
+    mov eax, esi
+    mul boardSize
+    add eax, edi
+    movzx edx, board[eax]
+    cmp dl, targetPlayer
+    jne check_down_init
+    inc ecx
+    jmp up_loop
+
+check_down_init:
+    mov esi, currRow
+    mov edi, currCol
+down_loop:
+    cmp esi, ebx
+    jge check_vertical_done
+    inc esi
+    mov eax, esi
+    mul boardSize
+    add eax, edi
+    movzx edx, board[eax]
+    cmp dl, targetPlayer
+    jne check_vertical_done
+    inc ecx
+    jmp down_loop
+
+check_vertical_done:
+    cmp ecx, 5
+    jge player_won
+
+    mov ecx, 1
+    mov esi, currRow
+    mov edi, currCol
+diag1_up_loop:
+    cmp esi, 0
+    jle diag1_down_init
+    cmp edi, 0
+    jle diag1_down_init
+    dec esi
+    dec edi
+    mov eax, esi
+    mul boardSize
+    add eax, edi
+    movzx edx, board[eax]
+    cmp dl, targetPlayer
+    jne diag1_down_init
+    inc ecx
+    jmp diag1_up_loop
+
+diag1_down_init:
+    mov esi, currRow
+    mov edi, currCol
+diag1_down_loop:
+    cmp esi, ebx
+    jge check_diag1_done
+    cmp edi, ebx
+    jge check_diag1_done
+    inc esi
+    inc edi
+    mov eax, esi
+    mul boardSize
+    add eax, edi
+    movzx edx, board[eax]
+    cmp dl, targetPlayer
+    jne check_diag1_done
+    inc ecx
+    jmp diag1_down_loop
+
+check_diag1_done:
+    cmp ecx, 5
+    jge player_won
+
+    mov ecx, 1
+    mov esi, currRow
+    mov edi, currCol
+diag2_up_loop:
+    cmp esi, 0
+    jle diag2_down_init
+    cmp edi, ebx
+    jge diag2_down_init
+    dec esi
+    inc edi
+    mov eax, esi
+    mul boardSize
+    add eax, edi
+    movzx edx, board[eax]
+    cmp dl, targetPlayer
+    jne diag2_down_init
+    inc ecx
+    jmp diag2_up_loop
+
+diag2_down_init:
+    mov esi, currRow
+    mov edi, currCol
+diag2_down_loop:
+    cmp esi, ebx
+    jge check_diag2_done
+    cmp edi, 0
+    jle check_diag2_done
+    inc esi
+    dec edi
+    mov eax, esi
+    mul boardSize
+    add eax, edi
+    movzx edx, board[eax]
+    cmp dl, targetPlayer
+    jne check_diag2_done
+    inc ecx
+    jmp diag2_down_loop
+
+check_diag2_done:
+    cmp ecx, 5
+    jge player_won
+
+    popad
+    mov eax, 0
+    ret
+
+player_won:
+    popad
+    mov eax, 1
+    ret
+CheckWin ENDP
+
+
+; ========================================================
+; CheckCaptures PROC: Pente pair-capture across 8 dirs.
+; ========================================================
+CheckCaptures PROC
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+
+    xor edi, edi
+    mov esi, 0
+
+cap_dir_loop:
+    cmp esi, 8
+    jge cap_done
+
+    mov ecx, boardSize
+    dec ecx
+
+    mov eax, INPUTROW
+    dec eax
+    add eax, dRow[esi*4]
+    cmp eax, 0
+    jl cap_next_dir
+    cmp eax, ecx
+    jg cap_next_dir
+    mov capStepR, eax
+
+    mov ebx, INPUTCOL
+    dec ebx
+    add ebx, dCol[esi*4]
+    cmp ebx, 0
+    jl cap_next_dir
+    cmp ebx, ecx
+    jg cap_next_dir
+    mov capStepC, ebx
+
+    mov eax, capStepR
+    mul boardSize
+    add eax, capStepC
+    mov capIdx1, eax
+
+    mov bl, board[eax]
+    cmp bl, 0
+    je cap_next_dir
+    cmp bl, currentplaya
+    je cap_next_dir
+
+    mov eax, capStepR
+    add eax, dRow[esi*4]
+    cmp eax, 0
+    jl cap_next_dir
+    cmp eax, ecx
+    jg cap_next_dir
+    mov capStepR, eax
+
+    mov ebx, capStepC
+    add ebx, dCol[esi*4]
+    cmp ebx, 0
+    jl cap_next_dir
+    cmp ebx, ecx
+    jg cap_next_dir
+    mov capStepC, ebx
+
+    mov eax, capStepR
+    mul boardSize
+    add eax, capStepC
+    mov capIdx2, eax
+
+    mov bl, board[eax]
+    cmp bl, 0
+    je cap_next_dir
+    cmp bl, currentplaya
+    je cap_next_dir
+
+    mov eax, capStepR
+    add eax, dRow[esi*4]
+    cmp eax, 0
+    jl cap_next_dir
+    cmp eax, ecx
+    jg cap_next_dir
+    mov capStepR, eax
+
+    mov ebx, capStepC
+    add ebx, dCol[esi*4]
+    cmp ebx, 0
+    jl cap_next_dir
+    cmp ebx, ecx
+    jg cap_next_dir
+    mov capStepC, ebx
+
+    mov eax, capStepR
+    mul boardSize
+    add eax, capStepC
+
+    mov bl, board[eax]
+    cmp bl, currentplaya
+    jne cap_next_dir
+
+    mov eax, capIdx1
+    mov board[eax], 0
+    mov eax, capIdx2
+    mov board[eax], 0
+
+    mov edx, OFFSET captureMsg
+    call WriteString
+    call WaitMsg
+
+    cmp currentplaya, 1
+    jne cap_p2
+    add p1Kills, 2
+    add totalP1Kills, 2
+    cmp p1Kills, 10
+    jl cap_next_dir
+    mov edi, 1
+    jmp cap_next_dir
+
+cap_p2:
+    add p2Kills, 2
+    add totalP2Kills, 2
+    cmp p2Kills, 10
+    jl cap_next_dir
+    mov edi, 1
+
+cap_next_dir:
+    inc esi
+    jmp cap_dir_loop
+
+cap_done:
+    mov eax, edi
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+CheckCaptures ENDP
+
+END main
